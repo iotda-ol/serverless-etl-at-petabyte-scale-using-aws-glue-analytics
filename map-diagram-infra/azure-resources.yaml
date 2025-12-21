@@ -1,0 +1,756 @@
+# Azure Resource Definitions for Serverless ETL at Petabyte Scale
+
+## Resource Configuration
+
+### 1. Data Storage Resources
+
+#### Azure Storage Accounts
+```yaml
+AzureStorageAccounts:
+  RawDataStorageAccount:
+    type: Microsoft.Storage/storageAccounts
+    apiVersion: '2023-01-01'
+    name: etlrawdata${ENVIRONMENT}${UNIQUE_ID}
+    location: eastus
+    sku:
+      name: Standard_LRS
+      tier: Standard
+    kind: StorageV2
+    properties:
+      accessTier: Hot
+      supportsHttpsTrafficOnly: true
+      minimumTlsVersion: TLS1_2
+      allowBlobPublicAccess: false
+      networkAcls:
+        defaultAction: Deny
+        bypass: AzureServices
+      encryption:
+        services:
+          blob:
+            enabled: true
+          file:
+            enabled: true
+        keySource: Microsoft.Keyvault
+        keyvaultproperties:
+          keyname: storage-encryption-key
+          keyvaulturi: https://${KEY_VAULT_NAME}.vault.azure.net
+      isHnsEnabled: true  # Hierarchical namespace for ADLS Gen2
+    tags:
+      environment: ${ENVIRONMENT}
+      purpose: raw-data-storage
+      
+  CuratedDataStorageAccount:
+    type: Microsoft.Storage/storageAccounts
+    apiVersion: '2023-01-01'
+    name: etlcurateddata${ENVIRONMENT}${UNIQUE_ID}
+    location: eastus
+    sku:
+      name: Standard_GRS
+      tier: Standard
+    kind: StorageV2
+    properties:
+      accessTier: Hot
+      supportsHttpsTrafficOnly: true
+      minimumTlsVersion: TLS1_2
+      allowBlobPublicAccess: false
+      encryption:
+        services:
+          blob:
+            enabled: true
+        keySource: Microsoft.Keyvault
+        keyvaultproperties:
+          keyname: storage-encryption-key
+          keyvaulturi: https://${KEY_VAULT_NAME}.vault.azure.net
+      isHnsEnabled: true
+    tags:
+      environment: ${ENVIRONMENT}
+      purpose: curated-data-storage
+```
+
+#### Blob Containers
+```yaml
+BlobContainers:
+  RawDataContainer:
+    type: Microsoft.Storage/storageAccounts/blobServices/containers
+    apiVersion: '2023-01-01'
+    name: etlrawdata${ENVIRONMENT}${UNIQUE_ID}/default/raw-data
+    properties:
+      publicAccess: None
+      metadata:
+        datazone: raw
+        retention: 90-days
+        
+  CuratedDataContainer:
+    type: Microsoft.Storage/storageAccounts/blobServices/containers
+    apiVersion: '2023-01-01'
+    name: etlcurateddata${ENVIRONMENT}${UNIQUE_ID}/default/curated-data
+    properties:
+      publicAccess: None
+      metadata:
+        datazone: curated
+        retention: 365-days
+```
+
+### 2. Azure Data Factory Resources
+
+#### Data Factory
+```yaml
+DataFactory:
+  Factory:
+    type: Microsoft.DataFactory/factories
+    apiVersion: '2018-06-01'
+    name: etl-data-factory-${ENVIRONMENT}
+    location: eastus
+    identity:
+      type: SystemAssigned
+    properties:
+      publicNetworkAccess: Disabled
+      globalParameters:
+        environment:
+          type: string
+          value: ${ENVIRONMENT}
+    tags:
+      environment: ${ENVIRONMENT}
+```
+
+#### Linked Services
+```yaml
+LinkedServices:
+  RawStorageLinkedService:
+    type: Microsoft.DataFactory/factories/linkedservices
+    apiVersion: '2018-06-01'
+    name: etl-data-factory-${ENVIRONMENT}/RawStorageLinkedService
+    properties:
+      type: AzureBlobFS
+      typeProperties:
+        url: https://etlrawdata${ENVIRONMENT}${UNIQUE_ID}.dfs.core.windows.net
+        accountKey:
+          type: AzureKeyVaultSecret
+          store:
+            referenceName: KeyVaultLinkedService
+            type: LinkedServiceReference
+          secretName: raw-storage-key
+          
+  SynapseLinkedService:
+    type: Microsoft.DataFactory/factories/linkedservices
+    apiVersion: '2018-06-01'
+    name: etl-data-factory-${ENVIRONMENT}/SynapseLinkedService
+    properties:
+      type: AzureSqlDW
+      typeProperties:
+        connectionString: Server=tcp:${SYNAPSE_WORKSPACE}.sql.azuresynapse.net,1433;Database=${DATABASE_NAME};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30
+        password:
+          type: AzureKeyVaultSecret
+          store:
+            referenceName: KeyVaultLinkedService
+            type: LinkedServiceReference
+          secretName: synapse-sql-password
+```
+
+#### Pipelines
+```yaml
+Pipelines:
+  ETLMasterPipeline:
+    type: Microsoft.DataFactory/factories/pipelines
+    apiVersion: '2018-06-01'
+    name: etl-data-factory-${ENVIRONMENT}/ETL-Master-Pipeline
+    properties:
+      activities:
+        - name: IngestRawData
+          type: Copy
+          inputs:
+            - referenceName: SourceDataset
+              type: DatasetReference
+          outputs:
+            - referenceName: RawDataDataset
+              type: DatasetReference
+          typeProperties:
+            source:
+              type: BlobSource
+            sink:
+              type: BlobSink
+            enableStaging: false
+            
+        - name: TriggerPurviewScan
+          type: WebActivity
+          dependsOn:
+            - activity: IngestRawData
+              dependencyConditions:
+                - Succeeded
+          typeProperties:
+            url: https://${PURVIEW_ACCOUNT}.purview.azure.com/scan/datasources/${DATASOURCE_NAME}/scans/${SCAN_NAME}/run
+            method: POST
+            authentication:
+              type: MSI
+              resource: https://purview.azure.net
+              
+        - name: TransformData
+          type: SynapseNotebook
+          dependsOn:
+            - activity: TriggerPurviewScan
+              dependencyConditions:
+                - Succeeded
+          typeProperties:
+            notebook:
+              referenceName: DataTransformationNotebook
+              type: NotebookReference
+            parameters:
+              inputPath:
+                value: /raw-data/
+                type: Expression
+              outputPath:
+                value: /curated-data/
+                type: Expression
+            sparkPool:
+              referenceName: ETLSparkPool
+              type: BigDataPoolReference
+              
+        - name: ValidateDataQuality
+          type: CustomActivity
+          dependsOn:
+            - activity: TransformData
+              dependencyConditions:
+                - Succeeded
+          typeProperties:
+            command: python data_quality_check.py
+            resourceLinkedService:
+              referenceName: BatchLinkedService
+              type: LinkedServiceReference
+            
+        - name: LoadToSynapse
+          type: Copy
+          dependsOn:
+            - activity: ValidateDataQuality
+              dependencyConditions:
+                - Succeeded
+          inputs:
+            - referenceName: CuratedDataDataset
+              type: DatasetReference
+          outputs:
+            - referenceName: SynapseDataset
+              type: DatasetReference
+          typeProperties:
+            source:
+              type: ParquetSource
+            sink:
+              type: SqlDWSink
+              preCopyScript: TRUNCATE TABLE staging.transactions
+            enableStaging: true
+```
+
+#### Triggers
+```yaml
+Triggers:
+  DailyETLTrigger:
+    type: Microsoft.DataFactory/factories/triggers
+    apiVersion: '2018-06-01'
+    name: etl-data-factory-${ENVIRONMENT}/DailyETLTrigger
+    properties:
+      type: ScheduleTrigger
+      typeProperties:
+        recurrence:
+          frequency: Day
+          interval: 1
+          startTime: 2024-01-01T02:00:00Z
+          timeZone: Eastern Standard Time
+      pipelines:
+        - pipelineReference:
+            referenceName: ETL-Master-Pipeline
+            type: PipelineReference
+          parameters:
+            executionDate: '@trigger().scheduledTime'
+```
+
+### 3. Azure Synapse Analytics
+
+#### Synapse Workspace
+```yaml
+SynapseWorkspace:
+  Workspace:
+    type: Microsoft.Synapse/workspaces
+    apiVersion: '2021-06-01'
+    name: etl-synapse-workspace-${ENVIRONMENT}
+    location: eastus
+    identity:
+      type: SystemAssigned
+    properties:
+      defaultDataLakeStorage:
+        accountUrl: https://etlcurateddata${ENVIRONMENT}${UNIQUE_ID}.dfs.core.windows.net
+        filesystem: synapse-data
+      sqlAdministratorLogin: sqladmin
+      sqlAdministratorLoginPassword: ${SQL_ADMIN_PASSWORD}
+      managedResourceGroupName: synapse-managed-rg-${ENVIRONMENT}
+      publicNetworkAccess: Disabled
+      managedVirtualNetwork: default
+      managedVirtualNetworkSettings:
+        preventDataExfiltration: true
+        allowedAadTenantIdsForLinking: []
+    tags:
+      environment: ${ENVIRONMENT}
+```
+
+#### Spark Pools
+```yaml
+SparkPools:
+  ETLSparkPool:
+    type: Microsoft.Synapse/workspaces/bigDataPools
+    apiVersion: '2021-06-01'
+    name: etl-synapse-workspace-${ENVIRONMENT}/ETLSparkPool
+    location: eastus
+    properties:
+      nodeCount: 3
+      nodeSizeFamily: MemoryOptimized
+      nodeSize: Large
+      autoScale:
+        enabled: true
+        minNodeCount: 3
+        maxNodeCount: 50
+      autoPause:
+        enabled: true
+        delayInMinutes: 15
+      sparkVersion: '3.3'
+      dynamicExecutorAllocation:
+        enabled: true
+        minExecutors: 1
+        maxExecutors: 48
+      cacheSize: 100
+      libraryRequirements:
+        filename: requirements.txt
+        content: |
+          pandas>=1.5.0
+          pyarrow>=10.0.0
+          delta-spark>=2.0.0
+    tags:
+      environment: ${ENVIRONMENT}
+      pool_type: etl-processing
+```
+
+#### SQL Pools
+```yaml
+SQLPools:
+  DedicatedSQLPool:
+    type: Microsoft.Synapse/workspaces/sqlPools
+    apiVersion: '2021-06-01'
+    name: etl-synapse-workspace-${ENVIRONMENT}/ETLSQLPool
+    location: eastus
+    sku:
+      name: DW100c
+      tier: DataWarehouse
+    properties:
+      collation: SQL_Latin1_General_CP1_CI_AS
+      maxSizeBytes: 263882790666240
+      storageAccountType: GRS
+      createMode: Default
+    tags:
+      environment: ${ENVIRONMENT}
+```
+
+### 4. Azure Purview
+
+#### Purview Account
+```yaml
+PurviewAccount:
+  Account:
+    type: Microsoft.Purview/accounts
+    apiVersion: '2021-07-01'
+    name: etl-purview-${ENVIRONMENT}
+    location: eastus
+    identity:
+      type: SystemAssigned
+    properties:
+      publicNetworkAccess: Disabled
+      managedResourceGroupName: purview-managed-rg-${ENVIRONMENT}
+    tags:
+      environment: ${ENVIRONMENT}
+```
+
+#### Data Sources
+```yaml
+DataSources:
+  RawDataSource:
+    type: Microsoft.Purview/accounts/datasources
+    apiVersion: '2021-07-01'
+    name: etl-purview-${ENVIRONMENT}/raw-storage-datasource
+    kind: AzureDataLakeStorage
+    properties:
+      endpoint: https://etlrawdata${ENVIRONMENT}${UNIQUE_ID}.dfs.core.windows.net
+      resourceId: /subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.Storage/storageAccounts/etlrawdata${ENVIRONMENT}${UNIQUE_ID}
+      collection:
+        referenceName: etl-collection
+        type: CollectionReference
+```
+
+#### Scans
+```yaml
+Scans:
+  RawDataScan:
+    type: Microsoft.Purview/accounts/datasources/scans
+    apiVersion: '2021-07-01'
+    name: etl-purview-${ENVIRONMENT}/raw-storage-datasource/raw-data-scan
+    kind: AzureDataLakeStorageCredentialScan
+    properties:
+      scanRulesetName: AzureDataLakeStorage
+      scanRulesetType: System
+      credential:
+        referenceName: purview-msi-credential
+        credentialType: ManagedIdentity
+      collection:
+        referenceName: etl-collection
+        type: CollectionReference
+```
+
+### 5. Orchestration Resources
+
+#### Logic Apps
+```yaml
+LogicApps:
+  ETLOrchestrationWorkflow:
+    type: Microsoft.Logic/workflows
+    apiVersion: '2019-05-01'
+    name: etl-orchestration-workflow-${ENVIRONMENT}
+    location: eastus
+    properties:
+      state: Enabled
+      definition:
+        $schema: https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#
+        contentVersion: 1.0.0.0
+        triggers:
+          Recurrence:
+            type: Recurrence
+            recurrence:
+              frequency: Day
+              interval: 1
+              schedule:
+                hours:
+                  - 2
+                minutes:
+                  - 0
+        actions:
+          TriggerDataFactory:
+            type: Http
+            inputs:
+              method: POST
+              uri: https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.DataFactory/factories/etl-data-factory-${ENVIRONMENT}/pipelines/ETL-Master-Pipeline/createRun?api-version=2018-06-01
+              authentication:
+                type: ManagedServiceIdentity
+              body:
+                executionDate: '@{utcNow()}'
+          MonitorPipeline:
+            type: ApiConnection
+            inputs:
+              host:
+                connection:
+                  name: azuredatafactory
+              method: get
+              path: /subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.DataFactory/factories/etl-data-factory-${ENVIRONMENT}/pipelineruns/@{body('TriggerDataFactory')?['runId']}
+            runAfter:
+              TriggerDataFactory:
+                - Succeeded
+    tags:
+      environment: ${ENVIRONMENT}
+```
+
+### 6. Monitoring Resources
+
+#### Azure Monitor
+```yaml
+AzureMonitor:
+  ActionGroups:
+    ETLAlertActionGroup:
+      type: Microsoft.Insights/actionGroups
+      apiVersion: '2023-01-01'
+      name: etl-alert-action-group
+      location: global
+      properties:
+        groupShortName: ETLAlerts
+        enabled: true
+        emailReceivers:
+          - name: OpsTeam
+            emailAddress: ops-team@example.com
+            useCommonAlertSchema: true
+        smsReceivers:
+          - name: OnCallEngineer
+            countryCode: '1'
+            phoneNumber: '5551234567'
+            
+  MetricAlerts:
+    DataFactoryFailedRuns:
+      type: Microsoft.Insights/metricAlerts
+      apiVersion: '2018-03-01'
+      name: datafactory-failed-runs-alert
+      location: global
+      properties:
+        description: Alert when Data Factory pipeline runs fail
+        severity: 2
+        enabled: true
+        scopes:
+          - /subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.DataFactory/factories/etl-data-factory-${ENVIRONMENT}
+        evaluationFrequency: PT5M
+        windowSize: PT15M
+        criteria:
+          allOf:
+            - threshold: 1
+              name: FailedRuns
+              metricNamespace: Microsoft.DataFactory/factories
+              metricName: PipelineFailedRuns
+              operator: GreaterThan
+              timeAggregation: Total
+              criterionType: StaticThresholdCriterion
+        actions:
+          - actionGroupId: /subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.Insights/actionGroups/etl-alert-action-group
+```
+
+#### Log Analytics Workspace
+```yaml
+LogAnalytics:
+  Workspace:
+    type: Microsoft.OperationalInsights/workspaces
+    apiVersion: '2022-10-01'
+    name: etl-log-analytics-${ENVIRONMENT}
+    location: eastus
+    properties:
+      sku:
+        name: PerGB2018
+      retentionInDays: 90
+      features:
+        enableLogAccessUsingOnlyResourcePermissions: true
+    tags:
+      environment: ${ENVIRONMENT}
+      
+  DiagnosticSettings:
+    DataFactoryDiagnostics:
+      type: Microsoft.Insights/diagnosticSettings
+      apiVersion: '2021-05-01-preview'
+      name: datafactory-diagnostics
+      scope: /subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.DataFactory/factories/etl-data-factory-${ENVIRONMENT}
+      properties:
+        workspaceId: /subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.OperationalInsights/workspaces/etl-log-analytics-${ENVIRONMENT}
+        logs:
+          - category: PipelineRuns
+            enabled: true
+          - category: ActivityRuns
+            enabled: true
+          - category: TriggerRuns
+            enabled: true
+        metrics:
+          - category: AllMetrics
+            enabled: true
+```
+
+### 7. Security Resources
+
+#### Key Vault
+```yaml
+KeyVault:
+  Vault:
+    type: Microsoft.KeyVault/vaults
+    apiVersion: '2023-02-01'
+    name: etl-keyvault-${ENVIRONMENT}
+    location: eastus
+    properties:
+      tenantId: ${TENANT_ID}
+      sku:
+        family: A
+        name: standard
+      enabledForDeployment: false
+      enabledForDiskEncryption: true
+      enabledForTemplateDeployment: true
+      enableSoftDelete: true
+      softDeleteRetentionInDays: 90
+      enablePurgeProtection: true
+      networkAcls:
+        defaultAction: Deny
+        bypass: AzureServices
+        ipRules: []
+        virtualNetworkRules: []
+      accessPolicies:
+        - tenantId: ${TENANT_ID}
+          objectId: ${DATA_FACTORY_MANAGED_IDENTITY}
+          permissions:
+            secrets:
+              - get
+              - list
+        - tenantId: ${TENANT_ID}
+          objectId: ${SYNAPSE_MANAGED_IDENTITY}
+          permissions:
+            secrets:
+              - get
+              - list
+    tags:
+      environment: ${ENVIRONMENT}
+      
+  Keys:
+    StorageEncryptionKey:
+      type: Microsoft.KeyVault/vaults/keys
+      apiVersion: '2023-02-01'
+      name: etl-keyvault-${ENVIRONMENT}/storage-encryption-key
+      properties:
+        kty: RSA
+        keySize: 2048
+        keyOps:
+          - encrypt
+          - decrypt
+          - sign
+          - verify
+          - wrapKey
+          - unwrapKey
+        attributes:
+          enabled: true
+```
+
+#### Managed Identities
+```yaml
+ManagedIdentities:
+  DataFactoryIdentity:
+    type: Microsoft.ManagedIdentity/userAssignedIdentities
+    apiVersion: '2023-01-31'
+    name: datafactory-managed-identity
+    location: eastus
+    
+  SynapseIdentity:
+    type: Microsoft.ManagedIdentity/userAssignedIdentities
+    apiVersion: '2023-01-31'
+    name: synapse-managed-identity
+    location: eastus
+```
+
+#### Role Assignments
+```yaml
+RoleAssignments:
+  DataFactoryStorageAccess:
+    type: Microsoft.Authorization/roleAssignments
+    apiVersion: '2022-04-01'
+    name: ${GUID}
+    properties:
+      roleDefinitionId: /subscriptions/${SUBSCRIPTION_ID}/providers/Microsoft.Authorization/roleDefinitions/ba92f5b4-2d11-453d-a403-e96b0029c9fe  # Storage Blob Data Contributor
+      principalId: ${DATA_FACTORY_MANAGED_IDENTITY}
+      principalType: ServicePrincipal
+      scope: /subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.Storage/storageAccounts/etlrawdata${ENVIRONMENT}${UNIQUE_ID}
+```
+
+### 8. Networking Resources
+
+#### Virtual Network
+```yaml
+VirtualNetwork:
+  VNet:
+    type: Microsoft.Network/virtualNetworks
+    apiVersion: '2023-04-01'
+    name: etl-vnet-${ENVIRONMENT}
+    location: eastus
+    properties:
+      addressSpace:
+        addressPrefixes:
+          - 10.0.0.0/16
+      subnets:
+        - name: etl-subnet
+          properties:
+            addressPrefix: 10.0.1.0/24
+            privateEndpointNetworkPolicies: Disabled
+            privateLinkServiceNetworkPolicies: Enabled
+        - name: synapse-subnet
+          properties:
+            addressPrefix: 10.0.2.0/24
+            delegations:
+              - name: synapse-delegation
+                properties:
+                  serviceName: Microsoft.Synapse/workspaces
+    tags:
+      environment: ${ENVIRONMENT}
+```
+
+#### Private Endpoints
+```yaml
+PrivateEndpoints:
+  SynapsePrivateEndpoint:
+    type: Microsoft.Network/privateEndpoints
+    apiVersion: '2023-04-01'
+    name: synapse-private-endpoint
+    location: eastus
+    properties:
+      subnet:
+        id: /subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.Network/virtualNetworks/etl-vnet-${ENVIRONMENT}/subnets/etl-subnet
+      privateLinkServiceConnections:
+        - name: synapse-connection
+          properties:
+            privateLinkServiceId: /subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.Synapse/workspaces/etl-synapse-workspace-${ENVIRONMENT}
+            groupIds:
+              - Sql
+```
+
+### 9. Data Ingestion Resources
+
+#### Event Hubs
+```yaml
+EventHubs:
+  Namespace:
+    type: Microsoft.EventHub/namespaces
+    apiVersion: '2022-10-01-preview'
+    name: etl-eventhub-${ENVIRONMENT}
+    location: eastus
+    sku:
+      name: Standard
+      tier: Standard
+      capacity: 10
+    properties:
+      isAutoInflateEnabled: true
+      maximumThroughputUnits: 20
+      zoneRedundant: true
+    tags:
+      environment: ${ENVIRONMENT}
+      
+  EventHub:
+    type: Microsoft.EventHub/namespaces/eventhubs
+    apiVersion: '2022-10-01-preview'
+    name: etl-eventhub-${ENVIRONMENT}/ingestion-stream
+    properties:
+      messageRetentionInDays: 7
+      partitionCount: 32
+      captureDescription:
+        enabled: true
+        encoding: Avro
+        destination:
+          name: EventHubArchive.AzureBlockBlob
+          properties:
+            storageAccountResourceId: /subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.Storage/storageAccounts/etlrawdata${ENVIRONMENT}${UNIQUE_ID}
+            blobContainer: event-hub-capture
+```
+
+## Estimated Costs (Monthly)
+
+### Small Scale (< 1TB/day)
+- Storage: $100-500
+- Data Factory: $200-800
+- Synapse Analytics: $300-1,200
+- Purview: $200-400
+- Networking: $50-100
+- **Total: $850-3,000/month**
+
+### Medium Scale (1-10TB/day)
+- Storage: $500-2,000
+- Data Factory: $800-3,500
+- Synapse Analytics: $1,200-6,000
+- Purview: $400-1,000
+- Event Hubs: $200-800
+- Networking: $200-500
+- **Total: $3,300-13,800/month**
+
+### Large Scale (10-100TB/day)
+- Storage: $2,000-10,000
+- Data Factory: $3,500-18,000
+- Synapse Analytics: $6,000-30,000
+- Purview: $1,000-3,000
+- Event Hubs: $800-3,000
+- Networking: $500-2,000
+- **Total: $13,800-66,000/month**
+
+### Petabyte Scale (100TB+/day)
+- Storage: $10,000-50,000
+- Data Factory: $18,000-100,000
+- Synapse Analytics: $30,000-200,000
+- Purview: $3,000-10,000
+- Event Hubs: $3,000-12,000
+- Networking: $2,000-10,000
+- **Total: $66,000-382,000/month**
+
+*Note: Costs vary based on actual usage, region, and optimization strategies*
