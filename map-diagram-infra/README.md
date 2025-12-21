@@ -8,12 +8,24 @@ This infrastructure supports petabyte-scale ETL workloads using serverless and m
 
 ## Directory Structure
 
-- `architecture-diagrams/` - Visual architecture diagrams in multiple formats
-- `component-mapping.md` - Detailed component mapping across cloud providers
-- `aws-resources.yaml` - AWS-specific resource definitions
-- `gcp-resources.yaml` - GCP-specific resource definitions
-- `azure-resources.yaml` - Azure-specific resource definitions
-- `universal-architecture.md` - Cloud-agnostic architecture documentation
+### Getting Started
+- **`QUICKSTART.md`** - Quick start guide with implementation steps and use cases
+- **`README.md`** - This file, overview of the infrastructure composer
+
+### Architecture Documentation
+- **`universal-architecture.md`** - Cloud-agnostic architecture guide with principles and patterns
+- **`component-mapping.md`** - Detailed component mapping across AWS, GCP, and Azure
+- **`service-comparison-matrix.md`** - Comprehensive service comparison and decision matrix
+
+### Cloud-Specific Resources
+- **`aws-resources.yaml`** - AWS-specific resource definitions (CloudFormation-style)
+- **`gcp-resources.yaml`** - GCP-specific resource definitions
+- **`azure-resources.yaml`** - Azure-specific resource definitions (ARM-style)
+
+### Visual Diagrams
+- **`architecture-diagrams/`** - Directory containing visual architecture diagrams
+  - `universal-architecture.md` - Mermaid diagrams (renders on GitHub)
+  - `plantuml-diagrams.puml` - PlantUML diagrams for specialized tools
 
 ## Key Components
 
@@ -50,3 +62,11 @@ Each cloud provider implementation follows the same logical architecture with pr
 - **Azure**: Data Factory, Blob Storage, Synapse Analytics, Logic Apps
 
 See `component-mapping.md` for detailed service equivalents.
+
+## Getting Started
+
+1. **New to this project?** Start with `QUICKSTART.md` for implementation guidance
+2. **Need architecture details?** Read `universal-architecture.md` for design principles
+3. **Choosing a cloud provider?** Review `service-comparison-matrix.md` for decision criteria
+4. **Ready to implement?** Use the cloud-specific YAML files for your chosen platform
+5. **Want to visualize?** Check `architecture-diagrams/` for visual representations
