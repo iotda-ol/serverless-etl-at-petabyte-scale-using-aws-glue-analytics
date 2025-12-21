@@ -1,0 +1,532 @@
+# AWS Resource Definitions for Serverless ETL at Petabyte Scale
+
+## Resource Configuration
+
+### 1. Data Storage Resources
+
+#### S3 Buckets
+```yaml
+S3Buckets:
+  RawDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: etl-raw-data-${Environment}
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToIA
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: INTELLIGENT_TIERING
+          - Id: TransitionToGlacier
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 365
+                StorageClass: GLACIER
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: RawDataStorage
+        
+  CuratedDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: etl-curated-data-${Environment}
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToIA
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 180
+                StorageClass: INTELLIGENT_TIERING
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt DataEncryptionKey.Arn
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: CuratedDataStorage
+```
+
+### 2. AWS Glue Resources
+
+#### Glue Database
+```yaml
+GlueDatabase:
+  RawDataDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: raw_data_db
+        Description: Database for raw ingested data
+        LocationUri: s3://etl-raw-data-${Environment}/
+        
+  CuratedDataDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: curated_data_db
+        Description: Database for curated/processed data
+        LocationUri: s3://etl-curated-data-${Environment}/
+```
+
+#### Glue Crawlers
+```yaml
+GlueCrawlers:
+  RawDataCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: raw-data-crawler
+      Role: !GetAtt GlueCrawlerRole.Arn
+      DatabaseName: !Ref RawDataDatabase
+      Targets:
+        S3Targets:
+          - Path: s3://etl-raw-data-${Environment}/
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+      Schedule:
+        ScheduleExpression: cron(0 0 * * ? *)
+      Tags:
+        Environment: !Ref Environment
+        
+  CuratedDataCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: curated-data-crawler
+      Role: !GetAtt GlueCrawlerRole.Arn
+      DatabaseName: !Ref CuratedDataDatabase
+      Targets:
+        S3Targets:
+          - Path: s3://etl-curated-data-${Environment}/
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+      Schedule:
+        ScheduleExpression: cron(0 2 * * ? *)
+```
+
+#### Glue ETL Jobs
+```yaml
+GlueJobs:
+  DataTransformationJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: data-transformation-job
+      Role: !GetAtt GlueJobRole.Arn
+      Command:
+        Name: glueetl
+        ScriptLocation: s3://etl-scripts-${Environment}/transform.py
+        PythonVersion: '3'
+      DefaultArguments:
+        --TempDir: s3://etl-temp-${Environment}/
+        --enable-metrics: true
+        --enable-continuous-cloudwatch-log: true
+        --enable-spark-ui: true
+        --spark-event-logs-path: s3://etl-logs-${Environment}/spark-logs/
+        --job-language: python
+      MaxRetries: 3
+      Timeout: 2880
+      GlueVersion: '4.0'
+      NumberOfWorkers: 10
+      WorkerType: G.1X
+      Tags:
+        Environment: !Ref Environment
+```
+
+#### Glue Data Quality
+```yaml
+GlueDataQuality:
+  DataQualityRuleset:
+    Type: AWS::Glue::DataQualityRuleset
+    Properties:
+      Name: curated-data-quality-rules
+      Ruleset: |
+        Rules = [
+          IsComplete "customer_id",
+          IsUnique "transaction_id",
+          ColumnValues "amount" >= 0,
+          ColumnDataType "created_date" = "DATE",
+          RowCount between 1000000 and 10000000000
+        ]
+      TargetTable:
+        DatabaseName: !Ref CuratedDataDatabase
+        TableName: transactions
+```
+
+### 3. Analytics Resources
+
+#### Amazon Athena
+```yaml
+AthenaResources:
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: etl-analytics-workgroup
+      Description: Workgroup for ETL analytics queries
+      WorkGroupConfiguration:
+        ResultConfiguration:
+          OutputLocation: s3://etl-athena-results-${Environment}/
+          EncryptionConfiguration:
+            EncryptionOption: SSE_S3
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        BytesScannedCutoffPerQuery: 1000000000000
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+```
+
+#### Redshift Serverless
+```yaml
+RedshiftServerless:
+  Namespace:
+    Type: AWS::RedshiftServerless::Namespace
+    Properties:
+      NamespaceName: etl-analytics-namespace
+      AdminUsername: admin
+      AdminUserPassword: !Ref DatabasePassword
+      DbName: analytics
+      IamRoles:
+        - !GetAtt RedshiftRole.Arn
+      LogExports:
+        - userlog
+        - connectionlog
+        
+  Workgroup:
+    Type: AWS::RedshiftServerless::Workgroup
+    Properties:
+      WorkgroupName: etl-analytics-workgroup
+      NamespaceName: !Ref Namespace
+      BaseCapacity: 32
+      PubliclyAccessible: false
+      SecurityGroupIds:
+        - !Ref RedshiftSecurityGroup
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+```
+
+### 4. Orchestration Resources
+
+#### Step Functions
+```yaml
+StepFunctions:
+  ETLStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: etl-orchestration
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "ETL Pipeline Orchestration",
+          "StartAt": "TriggerCrawler",
+          "States": {
+            "TriggerCrawler": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::aws-sdk:glue:startCrawler",
+              "Parameters": {
+                "Name": "raw-data-crawler"
+              },
+              "Next": "WaitForCrawler"
+            },
+            "WaitForCrawler": {
+              "Type": "Wait",
+              "Seconds": 60,
+              "Next": "CheckCrawlerStatus"
+            },
+            "CheckCrawlerStatus": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::aws-sdk:glue:getCrawler",
+              "Parameters": {
+                "Name": "raw-data-crawler"
+              },
+              "Next": "CrawlerComplete"
+            },
+            "CrawlerComplete": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.Crawler.State",
+                  "StringEquals": "READY",
+                  "Next": "StartGlueJob"
+                }
+              ],
+              "Default": "WaitForCrawler"
+            },
+            "StartGlueJob": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "data-transformation-job"
+              },
+              "Next": "DataQualityCheck"
+            },
+            "DataQualityCheck": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::aws-sdk:glue:startDataQualityRulesetEvaluationRun",
+              "Parameters": {
+                "DataSource": {
+                  "GlueTable": {
+                    "DatabaseName": "${CuratedDataDatabase}",
+                    "TableName": "transactions"
+                  }
+                },
+                "RulesetNames": ["curated-data-quality-rules"],
+                "Role": "${GlueJobRole}"
+              },
+              "End": true
+            }
+          }
+        }
+```
+
+#### EventBridge Rules
+```yaml
+EventBridgeRules:
+  DailyETLTrigger:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: daily-etl-trigger
+      Description: Trigger ETL pipeline daily
+      ScheduleExpression: cron(0 2 * * ? *)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt ETLStateMachine.Arn
+          RoleArn: !GetAtt EventBridgeRole.Arn
+          Id: ETLStateMachine
+          
+  S3NewDataTrigger:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: s3-new-data-trigger
+      Description: Trigger when new data arrives in S3
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - etl-raw-data-${Environment}
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt ETLStateMachine.Arn
+          RoleArn: !GetAtt EventBridgeRole.Arn
+          Id: ETLStateMachine
+```
+
+### 5. Monitoring Resources
+
+#### CloudWatch Alarms
+```yaml
+CloudWatchAlarms:
+  GlueJobFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: glue-job-failure
+      AlarmDescription: Alert when Glue job fails
+      MetricName: glue.driver.aggregate.numFailedTasks
+      Namespace: Glue
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref SNSTopic
+        
+  S3DataSizeAnomaly:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: s3-data-size-anomaly
+      AlarmDescription: Alert on unusual data size
+      MetricName: BucketSizeBytes
+      Namespace: AWS/S3
+      Dimensions:
+        - Name: BucketName
+          Value: !Ref RawDataBucket
+        - Name: StorageType
+          Value: StandardStorage
+      Statistic: Average
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 10000000000000
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref SNSTopic
+```
+
+### 6. Security Resources
+
+#### IAM Roles
+```yaml
+IAMRoles:
+  GlueJobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: GlueETLJobRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub '${RawDataBucket.Arn}/*'
+                  - !Sub '${CuratedDataBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt RawDataBucket.Arn
+                  - !GetAtt CuratedDataBucket.Arn
+```
+
+#### KMS Encryption Key
+```yaml
+KMSKeys:
+  DataEncryptionKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Encryption key for ETL data
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Enable IAM User Permissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: kms:*
+            Resource: '*'
+          - Sid: Allow services to use the key
+            Effect: Allow
+            Principal:
+              Service:
+                - glue.amazonaws.com
+                - s3.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:Encrypt
+              - kms:GenerateDataKey
+            Resource: '*'
+```
+
+### 7. Data Ingestion Resources
+
+#### Kinesis Data Streams
+```yaml
+KinesisStreams:
+  RealTimeDataStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: etl-realtime-stream
+      ShardCount: 5
+      RetentionPeriodHours: 168
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: !Ref DataEncryptionKey
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+```
+
+### 8. Cost Management
+
+#### AWS Budgets
+```yaml
+Budgets:
+  MonthlyETLBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: etl-monthly-budget
+        BudgetLimit:
+          Amount: 10000
+          Unit: USD
+        TimeUnit: MONTHLY
+        BudgetType: COST
+        CostFilters:
+          TagKeyValue:
+            - user:Environment$${Environment}
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: ops-team@example.com
+```
+
+## Estimated Costs (Monthly)
+
+### Small Scale (< 1TB/day)
+- S3 Storage: $100-500
+- Glue ETL: $200-1,000
+- Athena Queries: $50-200
+- Data Transfer: $50-100
+- **Total: $400-1,800/month**
+
+### Medium Scale (1-10TB/day)
+- S3 Storage: $500-2,000
+- Glue ETL: $1,000-5,000
+- Athena Queries: $200-1,000
+- Redshift Serverless: $500-2,000
+- Data Transfer: $200-500
+- **Total: $2,400-10,500/month**
+
+### Large Scale (10-100TB/day)
+- S3 Storage: $2,000-10,000
+- Glue ETL: $5,000-25,000
+- Athena Queries: $1,000-5,000
+- Redshift Serverless: $2,000-10,000
+- Data Transfer: $500-2,000
+- **Total: $10,500-52,000/month**
+
+### Petabyte Scale (100TB+/day)
+- S3 Storage: $10,000-50,000
+- Glue ETL: $25,000-150,000
+- Redshift Serverless: $10,000-50,000
+- Data Transfer: $2,000-10,000
+- **Total: $47,000-260,000/month**
+
+*Note: Costs vary based on actual usage, region, and optimization strategies*

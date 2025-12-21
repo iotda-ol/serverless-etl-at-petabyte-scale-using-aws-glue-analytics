@@ -1,0 +1,359 @@
+@startuml Universal ETL Architecture
+
+!define AWSPUML https://raw.githubusercontent.com/awslabs/aws-icons-for-plantuml/v14.0/dist
+!include AWSPUML/AWSCommon.puml
+!include AWSPUML/Storage/S3.puml
+!include AWSPUML/Analytics/Glue.puml
+!include AWSPUML/Analytics/Athena.puml
+!include AWSPUML/ApplicationIntegration/StepFunctions.puml
+
+title Universal Serverless ETL Architecture - Multi-Cloud
+
+skinparam linetype ortho
+skinparam rectangle {
+    BackgroundColor<<AWS>> #FF9900
+    BackgroundColor<<GCP>> #4285F4
+    BackgroundColor<<Azure>> #0078D4
+    BackgroundColor<<Universal>> #90EE90
+}
+
+rectangle "Data Sources" as sources {
+    [On-Premises Systems]
+    [SaaS Applications]
+    [Databases]
+    [File Systems]
+    [Streaming Sources]
+}
+
+rectangle "Ingestion Layer" <<Universal>> as ingestion {
+    rectangle "AWS" as aws_ingest {
+        [Transfer Family]
+        [Kinesis Streams]
+        [API Gateway]
+    }
+    
+    rectangle "GCP" as gcp_ingest {
+        [Transfer Service]
+        [Pub/Sub]
+        [Cloud Endpoints]
+    }
+    
+    rectangle "Azure" as azure_ingest {
+        [Data Box]
+        [Event Hubs]
+        [API Management]
+    }
+}
+
+rectangle "Raw Storage Layer" <<Universal>> as raw_storage {
+    rectangle "AWS" as aws_raw {
+        [S3 Raw Bucket]
+    }
+    
+    rectangle "GCP" as gcp_raw {
+        [Cloud Storage Raw]
+    }
+    
+    rectangle "Azure" as azure_raw {
+        [Blob Storage Raw]
+    }
+}
+
+rectangle "Data Catalog" <<Universal>> as catalog {
+    rectangle "AWS" as aws_catalog {
+        [Glue Data Catalog]
+        [Glue Crawlers]
+    }
+    
+    rectangle "GCP" as gcp_catalog {
+        [Data Catalog]
+        [Dataplex]
+    }
+    
+    rectangle "Azure" as azure_catalog {
+        [Azure Purview]
+    }
+}
+
+rectangle "ETL Processing" <<Universal>> as processing {
+    rectangle "AWS" as aws_etl {
+        [Glue ETL Jobs]
+        [Glue Data Quality]
+    }
+    
+    rectangle "GCP" as gcp_etl {
+        [Cloud Dataflow]
+        [Dataproc Serverless]
+    }
+    
+    rectangle "Azure" as azure_etl {
+        [Data Factory]
+        [Synapse Spark]
+    }
+}
+
+rectangle "Curated Storage" <<Universal>> as curated_storage {
+    rectangle "AWS" as aws_curated {
+        [S3 Curated Bucket]
+    }
+    
+    rectangle "GCP" as gcp_curated {
+        [Cloud Storage Curated]
+    }
+    
+    rectangle "Azure" as azure_curated {
+        [ADLS Gen2]
+    }
+}
+
+rectangle "Analytics Layer" <<Universal>> as analytics {
+    rectangle "AWS" as aws_analytics {
+        [Amazon Athena]
+        [Redshift Serverless]
+    }
+    
+    rectangle "GCP" as gcp_analytics {
+        [BigQuery]
+    }
+    
+    rectangle "Azure" as azure_analytics {
+        [Synapse SQL]
+    }
+}
+
+rectangle "Orchestration" <<Universal>> as orchestration {
+    rectangle "AWS" as aws_orch {
+        [Step Functions]
+        [EventBridge]
+    }
+    
+    rectangle "GCP" as gcp_orch {
+        [Cloud Composer]
+        [Cloud Scheduler]
+    }
+    
+    rectangle "Azure" as azure_orch {
+        [Logic Apps]
+        [Data Factory Triggers]
+    }
+}
+
+rectangle "Monitoring" <<Universal>> as monitoring {
+    rectangle "AWS" as aws_mon {
+        [CloudWatch]
+        [X-Ray]
+    }
+    
+    rectangle "GCP" as gcp_mon {
+        [Cloud Monitoring]
+        [Cloud Logging]
+    }
+    
+    rectangle "Azure" as azure_mon {
+        [Azure Monitor]
+        [Application Insights]
+    }
+}
+
+' Data flow
+sources --> ingestion
+ingestion --> raw_storage
+raw_storage --> catalog
+raw_storage --> processing
+catalog --> processing
+processing --> curated_storage
+curated_storage --> analytics
+
+' Control flow
+orchestration --> processing
+processing --> monitoring
+
+@enduml
+
+@startuml ETL Data Flow Sequence
+
+title ETL Pipeline Data Flow - Universal Pattern
+
+actor User
+participant "Data Source" as Source
+participant "Ingestion Service" as Ingest
+participant "Raw Storage" as Raw
+participant "Data Catalog" as Catalog
+participant "ETL Engine" as ETL
+participant "Data Quality" as Quality
+participant "Curated Storage" as Curated
+participant "Analytics Engine" as Analytics
+
+User -> Source: Request data extraction
+Source -> Ingest: Send data (batch/stream)
+Ingest -> Raw: Store raw data
+Raw -> Catalog: Trigger schema discovery
+Catalog -> Catalog: Create/update metadata
+
+note over ETL: Orchestrator triggers ETL job
+
+ETL -> Catalog: Read metadata
+ETL -> Raw: Read raw data
+ETL -> ETL: Apply transformations
+ETL -> Quality: Validate data
+Quality -> ETL: Return quality metrics
+
+alt Data quality passed
+    ETL -> Curated: Write processed data
+    Curated -> Catalog: Update catalog
+    
+    User -> Analytics: Submit query
+    Analytics -> Catalog: Read metadata
+    Analytics -> Curated: Execute query
+    Curated -> Analytics: Return results
+    Analytics -> User: Display results
+else Data quality failed
+    ETL -> User: Send alert
+    ETL -> Raw: Quarantine bad data
+end
+
+@enduml
+
+@startuml Component Relationships
+
+title Component Dependencies and Relationships
+
+package "Control Plane" {
+    [Orchestration Engine] as Orch
+    [Monitoring Dashboard] as Monitor
+    [IAM & Security] as Security
+}
+
+package "Data Plane" {
+    [Ingestion Services] as Ingest
+    [Storage Layer] as Storage
+    [Processing Engine] as Process
+    [Query Engine] as Query
+}
+
+package "Metadata Plane" {
+    [Data Catalog] as Catalog
+    [Schema Registry] as Schema
+    [Lineage Tracking] as Lineage
+}
+
+Orch --> Process : Trigger Jobs
+Orch --> Ingest : Schedule Ingestion
+Monitor --> Process : Collect Metrics
+Security --> Storage : Apply Policies
+
+Ingest --> Storage : Write Data
+Process --> Storage : Read/Write
+Query --> Storage : Query Data
+
+Storage --> Catalog : Register Assets
+Process --> Schema : Update Schema
+Process --> Lineage : Track Lineage
+Catalog --> Process : Provide Metadata
+Catalog --> Query : Provide Metadata
+
+@enduml
+
+@startuml Security Architecture
+
+title Multi-Cloud Security Architecture
+
+skinparam rectangle {
+    BackgroundColor<<Identity>> #FFE4E1
+    BackgroundColor<<Network>> #E0FFFF
+    BackgroundColor<<Data>> #F0E68C
+    BackgroundColor<<Compliance>> #DDA0DD
+}
+
+rectangle "External Access" as external {
+    actor "Business Users"
+    actor "Data Scientists"
+    actor "Engineers"
+}
+
+rectangle "Identity & Access" <<Identity>> as identity {
+    [Identity Provider]
+    [Multi-Factor Auth]
+    [Role-Based Access Control]
+    [Service Accounts]
+}
+
+rectangle "Network Security" <<Network>> as network {
+    [VPC/VNet]
+    [Private Endpoints]
+    [Firewall Rules]
+    [Network Policies]
+}
+
+rectangle "Data Security" <<Data>> as data_security {
+    [Encryption at Rest]
+    [Encryption in Transit]
+    [Key Management Service]
+    [Data Masking]
+    [Column-Level Security]
+}
+
+rectangle "Compliance & Audit" <<Compliance>> as compliance {
+    [Audit Logging]
+    [Policy Enforcement]
+    [Compliance Monitoring]
+    [Data Classification]
+}
+
+rectangle "Protected Resources" as resources {
+    database "Data Lake"
+    database "Data Warehouse"
+    component "ETL Jobs"
+}
+
+external --> identity
+identity --> network
+network --> data_security
+data_security --> resources
+
+resources --> compliance
+compliance --> identity : Feedback Loop
+
+@enduml
+
+@startuml Deployment Architecture
+
+title Multi-Environment Deployment Architecture
+
+cloud "Development Environment" {
+    [Dev Data Lake]
+    [Dev ETL Jobs]
+    [Dev Catalog]
+}
+
+cloud "Staging Environment" {
+    [Stage Data Lake]
+    [Stage ETL Jobs]
+    [Stage Catalog]
+}
+
+cloud "Production Environment" {
+    [Prod Data Lake Primary]
+    [Prod ETL Jobs]
+    [Prod Catalog]
+    [Prod Data Lake DR]
+}
+
+rectangle "CI/CD Pipeline" {
+    [Source Control] --> [Build & Test]
+    [Build & Test] --> [Deploy Dev]
+    [Deploy Dev] --> [Integration Tests]
+    [Integration Tests] --> [Deploy Staging]
+    [Deploy Staging] --> [UAT]
+    [UAT] --> [Deploy Production]
+}
+
+[Deploy Dev] ..> [Dev ETL Jobs]
+[Deploy Staging] ..> [Stage ETL Jobs]
+[Deploy Production] ..> [Prod ETL Jobs]
+
+[Prod Data Lake Primary] .r.> [Prod Data Lake DR] : Replicate
+
+@enduml
+
+@enduml

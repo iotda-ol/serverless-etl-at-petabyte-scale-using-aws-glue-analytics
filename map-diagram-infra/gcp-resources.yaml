@@ -1,0 +1,555 @@
+# GCP Resource Definitions for Serverless ETL at Petabyte Scale
+
+## Resource Configuration
+
+### 1. Data Storage Resources
+
+#### Cloud Storage Buckets
+```yaml
+CloudStorageBuckets:
+  RawDataBucket:
+    kind: storage#bucket
+    name: etl-raw-data-${PROJECT_ID}-${ENVIRONMENT}
+    location: US
+    storageClass: STANDARD
+    versioning:
+      enabled: true
+    lifecycle:
+      rule:
+        - action:
+            type: SetStorageClass
+            storageClass: NEARLINE
+          condition:
+            age: 90
+        - action:
+            type: SetStorageClass
+            storageClass: COLDLINE
+          condition:
+            age: 365
+    iamConfiguration:
+      uniformBucketLevelAccess:
+        enabled: true
+    encryption:
+      defaultKmsKeyName: projects/${PROJECT_ID}/locations/us/keyRings/etl-keyring/cryptoKeys/data-key
+    labels:
+      environment: ${ENVIRONMENT}
+      purpose: raw-data-storage
+      
+  CuratedDataBucket:
+    kind: storage#bucket
+    name: etl-curated-data-${PROJECT_ID}-${ENVIRONMENT}
+    location: US
+    storageClass: STANDARD
+    versioning:
+      enabled: true
+    lifecycle:
+      rule:
+        - action:
+            type: SetStorageClass
+            storageClass: NEARLINE
+          condition:
+            age: 180
+    iamConfiguration:
+      uniformBucketLevelAccess:
+        enabled: true
+    encryption:
+      defaultKmsKeyName: projects/${PROJECT_ID}/locations/us/keyRings/etl-keyring/cryptoKeys/data-key
+    labels:
+      environment: ${ENVIRONMENT}
+      purpose: curated-data-storage
+```
+
+### 2. BigQuery Resources
+
+#### BigQuery Datasets
+```yaml
+BigQueryDatasets:
+  RawDataset:
+    kind: bigquery#dataset
+    datasetReference:
+      datasetId: raw_data
+      projectId: ${PROJECT_ID}
+    location: US
+    description: Dataset for raw ingested data
+    defaultTableExpirationMs: null
+    defaultPartitionExpirationMs: 7776000000  # 90 days
+    labels:
+      environment: ${ENVIRONMENT}
+    access:
+      - role: OWNER
+        userByEmail: ${SERVICE_ACCOUNT_EMAIL}
+      - role: READER
+        groupByEmail: ${ANALYTICS_GROUP}
+        
+  CuratedDataset:
+    kind: bigquery#dataset
+    datasetReference:
+      datasetId: curated_data
+      projectId: ${PROJECT_ID}
+    location: US
+    description: Dataset for curated/processed data
+    defaultTableExpirationMs: null
+    defaultPartitionExpirationMs: 15552000000  # 180 days
+    labels:
+      environment: ${ENVIRONMENT}
+```
+
+#### BigQuery Tables
+```yaml
+BigQueryTables:
+  TransactionsTable:
+    kind: bigquery#table
+    tableReference:
+      projectId: ${PROJECT_ID}
+      datasetId: curated_data
+      tableId: transactions
+    schema:
+      fields:
+        - name: transaction_id
+          type: STRING
+          mode: REQUIRED
+        - name: customer_id
+          type: STRING
+          mode: REQUIRED
+        - name: amount
+          type: NUMERIC
+          mode: REQUIRED
+        - name: currency
+          type: STRING
+          mode: REQUIRED
+        - name: created_date
+          type: DATE
+          mode: REQUIRED
+        - name: created_timestamp
+          type: TIMESTAMP
+          mode: REQUIRED
+    timePartitioning:
+      type: DAY
+      field: created_date
+      requirePartitionFilter: true
+    clustering:
+      fields:
+        - customer_id
+        - currency
+    labels:
+      environment: ${ENVIRONMENT}
+```
+
+### 3. Cloud Dataflow Resources
+
+#### Dataflow Jobs
+```yaml
+DataflowJobs:
+  DataTransformationJob:
+    name: data-transformation-pipeline
+    type: JOB_TYPE_BATCH
+    environment:
+      tempLocation: gs://etl-temp-${PROJECT_ID}-${ENVIRONMENT}/temp
+      stagingLocation: gs://etl-temp-${PROJECT_ID}-${ENVIRONMENT}/staging
+      serviceAccountEmail: ${DATAFLOW_SERVICE_ACCOUNT}
+      network: projects/${PROJECT_ID}/global/networks/etl-vpc
+      subnetwork: regions/us-central1/subnetworks/etl-subnet
+      maxWorkers: 100
+      numWorkers: 10
+      workerMachineType: n1-standard-4
+      diskSizeGb: 100
+      workerDiskType: pd-standard
+      zone: us-central1-a
+      additionalExperiments:
+        - enable_stackdriver_agent_metrics
+        - shuffle_mode=service
+      additionalUserLabels:
+        environment: ${ENVIRONMENT}
+        job_type: etl-transformation
+    parameters:
+      input: gs://etl-raw-data-${PROJECT_ID}-${ENVIRONMENT}/*
+      output: gs://etl-curated-data-${PROJECT_ID}-${ENVIRONMENT}/
+      tempLocation: gs://etl-temp-${PROJECT_ID}-${ENVIRONMENT}/temp
+```
+
+### 4. Dataproc Serverless
+
+#### Dataproc Batches
+```yaml
+DataprocServerless:
+  SparkBatch:
+    name: spark-etl-batch
+    runtimeConfig:
+      version: "2.0"
+      properties:
+        spark.executor.instances: "10"
+        spark.driver.cores: "4"
+        spark.driver.memory: "16g"
+        spark.executor.cores: "4"
+        spark.executor.memory: "16g"
+    environmentConfig:
+      executionConfig:
+        serviceAccount: ${DATAPROC_SERVICE_ACCOUNT}
+        subnetworkUri: projects/${PROJECT_ID}/regions/us-central1/subnetworks/etl-subnet
+        networkTags:
+          - dataproc-serverless
+      peripheralsConfig:
+        metastoreService: projects/${PROJECT_ID}/locations/us-central1/services/etl-metastore
+        sparkHistoryServerConfig:
+          dataprocCluster: projects/${PROJECT_ID}/regions/us-central1/clusters/spark-history
+    labels:
+      environment: ${ENVIRONMENT}
+      job_type: spark-processing
+    sparkBatch:
+      mainPythonFileUri: gs://etl-scripts-${PROJECT_ID}-${ENVIRONMENT}/transform.py
+      args:
+        - --input=gs://etl-raw-data-${PROJECT_ID}-${ENVIRONMENT}/*
+        - --output=gs://etl-curated-data-${PROJECT_ID}-${ENVIRONMENT}/
+```
+
+### 5. Data Catalog & Dataplex
+
+#### Data Catalog
+```yaml
+DataCatalog:
+  EntryGroup:
+    name: projects/${PROJECT_ID}/locations/us-central1/entryGroups/etl-catalog
+    displayName: ETL Data Catalog
+    description: Catalog for ETL pipeline data assets
+    
+  Entries:
+    RawDataEntry:
+      name: projects/${PROJECT_ID}/locations/us-central1/entryGroups/etl-catalog/entries/raw-data
+      type: FILESET
+      displayName: Raw Data Lake
+      description: Raw ingested data from various sources
+      gcsFilesetSpec:
+        filePatterns:
+          - gs://etl-raw-data-${PROJECT_ID}-${ENVIRONMENT}/**
+      schema:
+        columns:
+          - column: file_path
+            type: string
+          - column: size_bytes
+            type: integer
+          - column: created_time
+            type: timestamp
+```
+
+#### Dataplex Configuration
+```yaml
+Dataplex:
+  Lake:
+    name: projects/${PROJECT_ID}/locations/us-central1/lakes/etl-lake
+    displayName: ETL Data Lake
+    description: Data lake for ETL workloads
+    labels:
+      environment: ${ENVIRONMENT}
+      
+  Zones:
+    RawZone:
+      name: projects/${PROJECT_ID}/locations/us-central1/lakes/etl-lake/zones/raw-zone
+      type: RAW
+      displayName: Raw Data Zone
+      description: Landing zone for raw data
+      discoverySpec:
+        enabled: true
+        schedule: "0 0 * * *"
+      resourceSpec:
+        locationType: SINGLE_REGION
+        
+    CuratedZone:
+      name: projects/${PROJECT_ID}/locations/us-central1/lakes/etl-lake/zones/curated-zone
+      type: CURATED
+      displayName: Curated Data Zone
+      description: Zone for processed data
+      discoverySpec:
+        enabled: true
+        schedule: "0 2 * * *"
+      resourceSpec:
+        locationType: SINGLE_REGION
+```
+
+### 6. Orchestration Resources
+
+#### Cloud Composer (Airflow)
+```yaml
+CloudComposer:
+  Environment:
+    name: projects/${PROJECT_ID}/locations/us-central1/environments/etl-composer
+    config:
+      nodeCount: 3
+      nodeConfig:
+        machineType: n1-standard-4
+        diskSizeGb: 100
+        network: projects/${PROJECT_ID}/global/networks/etl-vpc
+        subnetwork: projects/${PROJECT_ID}/regions/us-central1/subnetworks/etl-subnet
+        serviceAccount: ${COMPOSER_SERVICE_ACCOUNT}
+        tags:
+          - composer-worker
+      softwareConfig:
+        imageVersion: composer-2.5.0-airflow-2.5.3
+        pythonVersion: "3"
+        airflowConfigOverrides:
+          core-load_examples: "False"
+          webserver-expose_config: "True"
+        pypiPackages:
+          apache-airflow-providers-google: ">=10.0.0"
+          apache-airflow-providers-apache-spark: ">=4.0.0"
+        envVariables:
+          ENVIRONMENT: ${ENVIRONMENT}
+      workloadsConfig:
+        scheduler:
+          cpu: 2
+          memoryGb: 7.5
+          storageGb: 5
+          count: 2
+        webServer:
+          cpu: 2
+          memoryGb: 7.5
+          storageGb: 5
+        worker:
+          cpu: 2
+          memoryGb: 7.5
+          storageGb: 5
+          minCount: 2
+          maxCount: 12
+    labels:
+      environment: ${ENVIRONMENT}
+```
+
+#### Cloud Scheduler
+```yaml
+CloudScheduler:
+  DailyETLJob:
+    name: projects/${PROJECT_ID}/locations/us-central1/jobs/daily-etl-trigger
+    description: Trigger ETL pipeline daily
+    schedule: "0 2 * * *"
+    timeZone: America/New_York
+    httpTarget:
+      uri: https://composer-airflow-webserver.com/api/v1/dags/etl_pipeline/dagRuns
+      httpMethod: POST
+      headers:
+        Content-Type: application/json
+      oauthToken:
+        serviceAccountEmail: ${SCHEDULER_SERVICE_ACCOUNT}
+      body: '{"conf": {"execution_date": "{{ .ScheduleTime.Format \"2006-01-02T15:04:05Z07:00\" }}"}}'
+```
+
+### 7. Monitoring Resources
+
+#### Cloud Monitoring
+```yaml
+CloudMonitoring:
+  AlertPolicies:
+    DataflowJobFailure:
+      displayName: Dataflow Job Failure Alert
+      conditions:
+        - displayName: Job Failed
+          conditionThreshold:
+            filter: |
+              resource.type="dataflow_job"
+              AND metric.type="dataflow.googleapis.com/job/is_failed"
+            comparison: COMPARISON_GT
+            thresholdValue: 0
+            duration: 60s
+            aggregations:
+              - alignmentPeriod: 60s
+                perSeriesAligner: ALIGN_MAX
+      notificationChannels:
+        - ${EMAIL_NOTIFICATION_CHANNEL}
+      alertStrategy:
+        autoClose: 604800s
+        
+    BigQuerySlotUtilization:
+      displayName: BigQuery High Slot Usage
+      conditions:
+        - displayName: Slot Utilization > 80%
+          conditionThreshold:
+            filter: |
+              resource.type="bigquery_project"
+              AND metric.type="bigquery.googleapis.com/slots/allocated"
+            comparison: COMPARISON_GT
+            thresholdValue: 2000
+            duration: 300s
+            aggregations:
+              - alignmentPeriod: 60s
+                perSeriesAligner: ALIGN_MEAN
+      notificationChannels:
+        - ${EMAIL_NOTIFICATION_CHANNEL}
+```
+
+#### Cloud Logging
+```yaml
+CloudLogging:
+  LogSinks:
+    ETLAuditLogs:
+      name: etl-audit-logs
+      destination: bigquery.googleapis.com/projects/${PROJECT_ID}/datasets/audit_logs
+      filter: |
+        resource.type="dataflow_step"
+        OR resource.type="bigquery_resource"
+        OR resource.type="gcs_bucket"
+      includeChildren: true
+```
+
+### 8. Security Resources
+
+#### IAM Service Accounts
+```yaml
+IAMServiceAccounts:
+  DataflowServiceAccount:
+    accountId: dataflow-etl-sa
+    displayName: Dataflow ETL Service Account
+    description: Service account for Dataflow ETL jobs
+    projectId: ${PROJECT_ID}
+    
+  DataprocServiceAccount:
+    accountId: dataproc-etl-sa
+    displayName: Dataproc ETL Service Account
+    description: Service account for Dataproc Serverless jobs
+    projectId: ${PROJECT_ID}
+    
+  ComposerServiceAccount:
+    accountId: composer-etl-sa
+    displayName: Composer Orchestration Service Account
+    description: Service account for Cloud Composer
+    projectId: ${PROJECT_ID}
+```
+
+#### IAM Roles
+```yaml
+IAMRoles:
+  DataflowWorkerRole:
+    name: projects/${PROJECT_ID}/roles/dataflowETLWorker
+    title: Dataflow ETL Worker
+    description: Custom role for Dataflow workers
+    includedPermissions:
+      - storage.objects.get
+      - storage.objects.create
+      - storage.objects.delete
+      - storage.buckets.get
+      - bigquery.tables.get
+      - bigquery.tables.getData
+      - bigquery.tables.updateData
+      - bigquery.jobs.create
+      - dataflow.jobs.get
+      - dataflow.jobs.updateContents
+    stage: GA
+```
+
+#### Cloud KMS
+```yaml
+CloudKMS:
+  KeyRing:
+    name: projects/${PROJECT_ID}/locations/us/keyRings/etl-keyring
+    
+  CryptoKey:
+    name: projects/${PROJECT_ID}/locations/us/keyRings/etl-keyring/cryptoKeys/data-key
+    purpose: ENCRYPT_DECRYPT
+    versionTemplate:
+      protectionLevel: SOFTWARE
+      algorithm: GOOGLE_SYMMETRIC_ENCRYPTION
+    rotationPeriod: 7776000s  # 90 days
+    nextRotationTime: ${NEXT_ROTATION_TIME}
+    labels:
+      environment: ${ENVIRONMENT}
+```
+
+### 9. Networking Resources
+
+#### VPC Network
+```yaml
+VPCNetwork:
+  Network:
+    name: etl-vpc
+    autoCreateSubnetworks: false
+    routingConfig:
+      routingMode: REGIONAL
+      
+  Subnetwork:
+    name: etl-subnet
+    network: projects/${PROJECT_ID}/global/networks/etl-vpc
+    ipCidrRange: 10.0.0.0/24
+    region: us-central1
+    privateIpGoogleAccess: true
+    logConfig:
+      enable: true
+      aggregationInterval: INTERVAL_5_SEC
+      flowSampling: 0.5
+```
+
+#### Firewall Rules
+```yaml
+FirewallRules:
+  AllowInternalETL:
+    name: allow-internal-etl
+    network: projects/${PROJECT_ID}/global/networks/etl-vpc
+    direction: INGRESS
+    priority: 1000
+    sourceRanges:
+      - 10.0.0.0/24
+    allowed:
+      - IPProtocol: tcp
+        ports:
+          - "0-65535"
+      - IPProtocol: udp
+        ports:
+          - "0-65535"
+```
+
+### 10. Data Ingestion Resources
+
+#### Pub/Sub
+```yaml
+PubSub:
+  Topic:
+    name: projects/${PROJECT_ID}/topics/etl-ingestion-topic
+    labels:
+      environment: ${ENVIRONMENT}
+    messageStoragePolicy:
+      allowedPersistenceRegions:
+        - us-central1
+        
+  Subscription:
+    name: projects/${PROJECT_ID}/subscriptions/etl-ingestion-subscription
+    topic: projects/${PROJECT_ID}/topics/etl-ingestion-topic
+    ackDeadlineSeconds: 60
+    messageRetentionDuration: 604800s  # 7 days
+    retryPolicy:
+      minimumBackoff: 10s
+      maximumBackoff: 600s
+    expirationPolicy:
+      ttl: 2678400s  # 31 days
+```
+
+## Estimated Costs (Monthly)
+
+### Small Scale (< 1TB/day)
+- Cloud Storage: $100-500
+- Dataflow: $200-1,000
+- BigQuery: $100-500
+- Cloud Composer: $300-600
+- Networking: $50-100
+- **Total: $750-2,700/month**
+
+### Medium Scale (1-10TB/day)
+- Cloud Storage: $500-2,000
+- Dataflow: $1,000-5,000
+- BigQuery: $500-3,000
+- Cloud Composer: $600-1,200
+- Networking: $200-500
+- **Total: $2,800-11,700/month**
+
+### Large Scale (10-100TB/day)
+- Cloud Storage: $2,000-10,000
+- Dataflow: $5,000-25,000
+- BigQuery: $3,000-15,000
+- Cloud Composer: $1,200-2,400
+- Networking: $500-2,000
+- **Total: $11,700-54,400/month**
+
+### Petabyte Scale (100TB+/day)
+- Cloud Storage: $10,000-50,000
+- Dataflow: $25,000-150,000
+- BigQuery: $15,000-100,000
+- Cloud Composer: $2,400-5,000
+- Networking: $2,000-10,000
+- **Total: $54,400-315,000/month**
+
+*Note: Costs vary based on actual usage, region, and optimization strategies*
